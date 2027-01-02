@@ -24,10 +24,26 @@ jobs:
       - name: ⤵️ Check out fork
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
+      - name: 🔎 Check for pending sync pull request
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(gh pr list --repo "${GITHUB_REPOSITORY}" \
+            --base main --head sync-upstream --state open \
+            --json number --jq '.[0].number // empty')
+          echo "number=${pr}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${pr}" ]]; then
+            gh pr edit "${pr}" --repo "${GITHUB_REPOSITORY}" --add-label dependencies
+            echo "Sync PR #${pr} is pending; leaving its commits and checks intact."
+          fi
+
       - name: 🔄 Fetch upstream
+        if: steps.pending.outputs.number == ''
         run: |
           git remote add upstream https://github.com/hassio-addons/app-nut.git
           git fetch upstream main
@@ -36,6 +52,7 @@ jobs:
 
       - name: 🧭 Determine whether sync is needed
         id: check
+        if: steps.pending.outputs.number == ''
         run: |
           base="$(cat .upstream-main-sha 2>/dev/null || true)"
           upstream="$(git rev-parse upstream/main)"
@@ -81,7 +98,10 @@ jobs:
 
           git checkout -B sync-upstream origin/main
 
-          if ! git diff --binary "${BASE}" "${UPSTREAM}" -- .             ':(exclude).github/workflows/**' | git apply --index --3way; then
+          patch=$(mktemp)
+          trap 'rm -f "$patch"' EXIT
+          git diff --binary "${BASE}" "${UPSTREAM}" -- . ':(exclude).github/workflows/**' > "$patch"
+          if [[ -s "$patch" ]] && ! git apply --index --3way "$patch"; then
             echo "::error::Upstream application changes conflict with fork-specific changes."
             git status --short
             exit 1
@@ -93,9 +113,11 @@ jobs:
           git commit -m "Sync upstream hassio-addons/app-nut"
 
           auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth_header}"             push --force-with-lease origin sync-upstream
+          echo "::add-mask::${auth_header}"
+          git -c http.extraheader="AUTHORIZATION: basic ${auth_header}" \
+            push --force-with-lease origin sync-upstream
 
-      - name: 🔀 Open or reuse sync pull request
+      - name: 🔀 Open sync pull request
         if: steps.check.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,14 +126,14 @@ jobs:
           body='Automated sync of application/build changes from `hassio-addons/app-nut:main`. CI must pass before this PR is merged.'
 
           if [[ "${WORKFLOW_CHANGES}" == "true" ]]; then
-            body="${body}
-
-          ⚠️ Upstream also changed files under `.github/workflows/`. Those privileged files are intentionally not imported automatically and should be reviewed separately."
+            body+=$'\n\n'
+            body+='⚠️ Upstream also changed files under `.github/workflows/`. Those privileged files are intentionally not imported automatically and should be reviewed separately.'
           fi
 
-          if gh pr view sync-upstream --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh pr edit sync-upstream               --repo "${GITHUB_REPOSITORY}"               --body "${body}"
-            echo "Updated existing sync pull request."
-          else
-            gh pr create               --repo "${GITHUB_REPOSITORY}"               --base main               --head sync-upstream               --title "Sync upstream hassio-addons/app-nut"               --body "${body}"
-          fi
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head sync-upstream \
+            --title "Sync upstream hassio-addons/app-nut" \
+            --body "${body}" \
+            --label dependencies
